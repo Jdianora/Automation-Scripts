@@ -46,7 +46,7 @@ param(
     [switch]$SwitchUser          # sign in as a different Microsoft 365 account (browser account picker)
 )
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-12-22'          # shown at the start, in the log and in the email - tells you who's on an old copy
+$ScriptVersion = '2026-12-30'          # shown at the start, in the log and in the email - tells you who's on an old copy
 # keep the window open if anything goes wrong, so you can read the error
 trap { Write-Host "`nERROR: $(($_.Exception.Message -split "`n")[0])" -ForegroundColor Red; Write-Host "  at line $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor DarkGray; Read-Host 'Press Enter to close'; break }
 
@@ -79,7 +79,7 @@ $CalendarYears  = 3                     # how far ahead to cancel / decline meet
 # Teams - same rules as Send-NewHirePackets.ps1 (and it reads the same "Teams Chats.csv" if you have one)
 $ChatMustContain = 'New Hire|New User'
 $TestChatName    = ''                   # e.g. 'Packet Test' - while set, the equipment request goes to this chat instead
-$BranchAliases   = @{ 'NORTHSIDE' = 'NTH'; 'LAKEVIEW' = 'LKV'; 'BAYSIDE' = 'BAY'; 'RIVERTON' = 'RVT'; 'HBX' = 'HBR'; 'HARBOR' = 'HBR' }
+$BranchAliases   = @{ 'NORTHSIDE' = 'NTH'; 'SUMMIT' = 'SMT'; 'LAKEVIEW' = 'LKV'; 'BAYSIDE' = 'BAY'; 'RIVERTON' = 'RVT'; 'HBX' = 'HBR'; 'HARBOR' = 'HBR' }
 $RemoteBranches  = @('RMT', 'REMOTE')
 $FollowUpDays    = 3                    # already asked this many days ago (or more) -> post the follow-up instead
 # 365 Office field -> branch code, from the same locations file the PDF / phone macros use (A = full name, C = code)
@@ -645,7 +645,12 @@ function Load-Locations {
     foreach ($v in $odsRows) {
         $name = if ($v.Count -gt 0) { ("" + $v[0]).Trim() } else { '' }
         $code = if ($v.Count -gt 2) { ("" + $v[2]).Trim() } else { '' }
-        if ($name -and $code -and $code -notmatch '(?i)abbrev|code') { $list.Add([pscustomobject]@{ Name = $name; Code = $code.ToUpper(); Key = ((Letters $name) -replace '^contoso(of)?', '') }) }
+        if ($name -and $code -and $code -notmatch '(?i)abbrev|code') {
+            $list.Add([pscustomobject]@{ Name = $name; Code = $code.ToUpper(); Key = ((Letters $name) -replace '^contoso(of)?', '') })
+            # also match the short name in column B, e.g. a 365 Office of "Contoso Health of Summit" -> SMT (legal name "Northpeak Health Inc")
+            $short = if ($v.Count -gt 1) { ("" + $v[1]).Trim() } else { '' }
+            if ($short) { $list.Add([pscustomobject]@{ Name = $name; Code = $code.ToUpper(); Key = ((Letters $short) -replace '^contoso(of)?', '') }) }
+        }
     }
     return $list
 }

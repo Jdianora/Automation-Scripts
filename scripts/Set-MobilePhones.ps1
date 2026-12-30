@@ -264,18 +264,19 @@ function Resolve-Group([string]$item) {
 }
 # Branch codes whose 365 groups use a different code: sheet code = code in the group names,
 # e.g. the sheet says RVT but the group is "All - Riverton (RVM)". Add more as  'SHEET' = 'GROUP'
-$GroupCodeAliases = @{ 'RVT' = 'RVM' }
+$GroupCodeAliases = @{ 'RVT' = 'RVM'; 'SMT' = 'SUM'; 'SUMMIT' = 'SUM' }   # Summit: sheet SMT / Summit, group "All - Summit (SUM)"
 
 function Find-BranchAll([string]$code) {
     if ($GroupCodeAliases.ContainsKey($code)) { $code = $GroupCodeAliases[$code] }
     $hits = @(Get-AllGroups | Where-Object { $_.DisplayName -match ('^All - .+ \(' + [regex]::Escape($code) + '\)$') -and $_.DisplayName -notmatch ' (Red|Blue) \(' })
     return ($hits | Sort-Object { $_.DisplayName.Length } | Select-Object -First 1)
 }
-function Find-CityGroup([string]$prefix, $allGroup) {
-    if ($allGroup.DisplayName -notmatch '^All - (.+?) \([A-Z]{3}\)$') { return $null }
-    $city = NormName $Matches[1]
+function Find-CityGroup([string]$prefix, $allGroup, [string[]]$codes = @()) {
+    # "<prefix> - <city>" (e.g. Nurses - Duluth), or "<prefix> - <code>" (e.g. Nurses - SMT / CNA - SMT for Summit)
+    if ($allGroup.DisplayName -notmatch '^All - (.+?) \(([A-Z]{3})\)$') { return $null }
+    $want = @((NormName $Matches[1]), (NormName $Matches[2])) + @($codes | Where-Object { $_ } | ForEach-Object { NormName $_ })
     foreach ($g in (Get-AllGroups)) {
-        if ($g.DisplayName -match ('^' + $prefix + ' - (.+)$') -and (NormName $Matches[1]) -eq $city) { return $g }
+        if ($g.DisplayName -match ('^' + $prefix + ' - (.+)$') -and $want -contains (NormName $Matches[1])) { return $g }
     }
     return $null
 }
@@ -288,6 +289,9 @@ function Get-TargetGroups($r) {
         if ($item.Trim()) { $list.Add((Resolve-Group $item.Trim())) }
     }
     $code = ("" + $r.BranchCode).Trim().ToUpper()
+    # every name this branch goes by (e.g. SMT / SUMMIT / SUM), so "Nurses - SMT" is found whichever the sheet used
+    $gc = if ($GroupCodeAliases.ContainsKey($code)) { $GroupCodeAliases[$code] } else { $code }
+    $codes = @($code, $gc) + @($GroupCodeAliases.Keys | Where-Object { $GroupCodeAliases[$_] -eq $gc })
     $allG = $null
     if ($code -and ($r.AllBranch -eq 'Y' -or $r.NursesBranch -eq 'Y' -or $r.CNABranch -eq 'Y')) { $allG = Find-BranchAll $code }
     if ($r.AllBranch -eq 'Y') {
@@ -295,12 +299,16 @@ function Get-TargetGroups($r) {
         elseif ($code) { $list.Add(@{ Label = "All - ($code)"; Missing = 'no All group for this branch code' }) }
     }
     # no Nurses / CNA group for the branch = they just get the main Nurses / CNA group from their role groups
-    if ($r.NursesBranch -eq 'Y' -and $allG) { $g = Find-CityGroup 'Nurses' $allG; if ($g) { $list.Add(@{ Group = $g; Label = $g.DisplayName }) } }
-    if ($r.CNABranch -eq 'Y' -and $allG)    { $g = Find-CityGroup 'CNA' $allG;    if ($g) { $list.Add(@{ Group = $g; Label = $g.DisplayName }) } }
-    # HCC - Minnesota / Wisconsin / Florida only; HCCs in other states just get HCC
+    if ($r.NursesBranch -eq 'Y' -and $allG) { $g = Find-CityGroup 'Nurses' $allG $codes; if ($g) { $list.Add(@{ Group = $g; Label = $g.DisplayName }) } }
+    if ($r.CNABranch -eq 'Y' -and $allG)    { $g = Find-CityGroup 'CNA' $allG $codes;    if ($g) { $list.Add(@{ Group = $g; Label = $g.DisplayName }) } }
+    # HCC - Minnesota / Wisconsin / Florida; elsewhere an "HCC - <city>" group if there is one (e.g. HCC - Summit), otherwise just HCC
     if ($r.HCCState -eq 'Y') {
         $st = StateName $r.BranchState
         if ($st) { $list.Add((Resolve-Group "HCC - $st")) }
+        else {
+            if (-not $allG -and $code) { $allG = Find-BranchAll $code }
+            if ($allG) { $g = Find-CityGroup 'HCC' $allG $codes; if ($g) { $list.Add(@{ Group = $g; Label = $g.DisplayName }) } }
+        }
     }
     if ($r.HasPhone -eq 'Y') { $list.Add((Resolve-Group 'Contoso')) }
     $seen = @{}; $out = @()

@@ -32,7 +32,7 @@ $ChatMustContain = 'New Hire|New User'    # the chat name must include one of th
 $TestChatName    = ''          # e.g. 'Packet Test' - while set, EVERYTHING goes to this one chat instead
 $UploadFolder    = 'Microsoft Teams Chat Files'
 # Column F values that aren't the chat's code
-$BranchAliases   = @{ 'NORTHSIDE' = 'NTH'; 'LAKEVIEW' = 'LKV'; 'BAYSIDE' = 'BAY'; 'RIVERTON' = 'RVT'; 'HBX' = 'HBR'; 'HARBOR' = 'HBR' }
+$BranchAliases   = @{ 'NORTHSIDE' = 'NTH'; 'SUMMIT' = 'SMT'; 'LAKEVIEW' = 'LKV'; 'BAYSIDE' = 'BAY'; 'RIVERTON' = 'RVT'; 'HBX' = 'HBR'; 'HARBOR' = 'HBR' }
 $RemoteBranches  = @('RMT', 'REMOTE')     # column F values that mean a remote start (anything containing "remote" counts too)
 $Domain          = '@contoso.com'
 # Managers whose email isn't First.Last@contoso.com (name as typed in column H = email)
@@ -184,18 +184,32 @@ try {
         } else {
             try {
                 $chatId  = $fc.Chat.id
+                $script:step = 'reading the chat members'
                 $members = @(GetAll "$G/chats/$chatId/members" | Where-Object { $_.email } | ForEach-Object { @{ email = $_.email } })
                 $atts = @(); $tags = ''
                 foreach ($h in $hires) {
                     # upload to your OneDrive, the way Teams does with a dragged-in file
                     $leaf  = Split-Path $h.PacketPath -Leaf
                     $path  = ($UploadFolder + '/' + $leaf) -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }
+                    $script:step = "uploading $leaf to your OneDrive"
                     $item  = Invoke-MgGraphRequest -Method PUT -Uri ("$G/me/drive/root:/" + ($path -join '/') + ':/content') `
                                 -InputFilePath $h.PacketPath -ContentType 'application/pdf'
+                    $script:step = "sharing $leaf with the chat"
                     # read-only access for everyone in the chat, so nobody has to request access
                     if ($members.Count) {
+                        # share with the whole chat in one go; if anyone in the chat can't be shared with (a termed / blocked
+                        # account, a guest, a shared mailbox), fall back to one at a time and skip just those people
                         $inv = @{ recipients = $members; roles = @('read'); requireSignIn = $true; sendInvitation = $false } | ConvertTo-Json -Depth 5
-                        Invoke-MgGraphRequest -Method POST -Uri "$G/me/drive/items/$($item.id)/invite" -Body $inv -ContentType 'application/json' | Out-Null
+                        try { Invoke-MgGraphRequest -Method POST -Uri "$G/me/drive/items/$($item.id)/invite" -Body $inv -ContentType 'application/json' | Out-Null }
+                        catch {
+                            $skipped = @()
+                            foreach ($m in $members) {
+                                $one = @{ recipients = @($m); roles = @('read'); requireSignIn = $true; sendInvitation = $false } | ConvertTo-Json -Depth 5
+                                try { Invoke-MgGraphRequest -Method POST -Uri "$G/me/drive/items/$($item.id)/invite" -Body $one -ContentType 'application/json' | Out-Null }
+                                catch { $skipped += $m.email }
+                            }
+                            if ($skipped) { Write-Host ("    couldn't share the packet with: " + ($skipped -join ', ') + " (termed / guest / no license?) - everyone else has access") -ForegroundColor Yellow }
+                        }
                     }
                     $guid = ([regex]::Match($item.eTag, '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')).Value
                     $atts += @{ id = $guid; contentType = 'reference'; contentUrl = $item.webUrl; name = $item.name }
@@ -203,13 +217,19 @@ try {
                 }
                 $html = "<p><strong>New Hire Info $date</strong></p>" + (($lines | ForEach-Object { "<p>" + [System.Net.WebUtility]::HtmlEncode($_) + "</p>" }) -join '') + $tags
                 $msg = @{ body = @{ contentType = 'html'; content = $html }; attachments = $atts } | ConvertTo-Json -Depth 6
+                $script:step = 'posting the message in the chat'
                 Invoke-MgGraphRequest -Method POST -Uri "$G/chats/$chatId/messages" -Body $msg -ContentType 'application/json' | Out-Null
                 $status = 'Sent'
                 Write-Host '    Sent' -ForegroundColor Green
                 # sends to the test chat aren't logged, so the same people still go to the real chats later
                 if (-not $TestChatName) { foreach ($h in $hires) { $newlySent.Add([pscustomobject]@{ Name = $h.Name; StartDate = $h.StartDate; Branch = $branch; Chat = $chatName; Sent = (Get-Date -Format 'MM/dd/yyyy h:mm tt') }) } }
             } catch {
-                $status = 'ERROR - ' + (($_.Exception.Message -split "`n")[0])
+                $detail = ''
+                if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+                    try { $e = $_.ErrorDetails.Message | ConvertFrom-Json; $detail = "$($e.error.code): $($e.error.message)" } catch { $detail = ($_.ErrorDetails.Message -split "`n")[0] }
+                }
+                if (-not $detail) { $detail = (($_.Exception.Message -split "`n")[0]) }
+                $status = "ERROR while $($script:step) - $detail"
                 Write-Host "    $status" -ForegroundColor Red
             }
         }

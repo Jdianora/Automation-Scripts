@@ -52,7 +52,9 @@ Private Const LOC_FAX_COL As Long = 0         ' fax column (0 = find the header 
 ' Address columns are found by their headers: Address/Street, City, State, Zip/Postal.
 ' If there's only one "Address" column like "123 Main St, Metro City, MN 55401", it's split up.
 Private Const DEFAULT_BRANCH As String = "MET"           ' numbers used when a branch has none listed
-Private Const BRANCH_ALIASES As String = "NORTHSIDE=NTH"   ' sheet value = locations code; separate with ;
+Private Const BRANCH_ALIASES As String = "NORTHSIDE=NTH;SUMMIT=SMT"   ' sheet value = locations code; separate with ;
+' 365 Office name for branches whose legal name in the locations file isn't what users should see (code=name; separate with ;)
+Private Const OFFICE_NAME_OVERRIDES As String = "SMT=Contoso Health of Summit"
 Private Const REMOTE_BRANCHES As String = "RMT;REMOTE"   ' remote starts
 
 Sub PushMobilePhones()
@@ -215,6 +217,17 @@ Private Function AutomationFolder() As String
     AutomationFolder = f
 End Function
 
+' Office name override for a code (OFFICE_NAME_OVERRIDES), otherwise the name from the locations file
+Private Function OfficeNameFor(ByVal code As String, ByVal fullName As String) As String
+    Dim p As Variant
+    OfficeNameFor = fullName
+    For Each p In Split(OFFICE_NAME_OVERRIDES, ";")
+        If InStr(p, "=") > 0 Then
+            If StrComp(Trim$(Split(p, "=")(0)), Trim$(code), vbTextCompare) = 0 Then OfficeNameFor = Trim$(Mid$(p, InStr(p, "=") + 1)): Exit Function
+        End If
+    Next p
+End Function
+
 ' Locations workbook -> code => (full name, office phone, fax)
 Private Function LoadLocations(ByVal path As String) As Object
     Dim wb As Workbook, ws As Worksheet, openedHere As Boolean
@@ -268,6 +281,7 @@ Private Function LoadLocations(ByVal path As String) As Object
                 a = SplitAddress(CStr(v(3)))
                 v(3) = a(0): v(4) = a(1): v(5) = a(2): v(6) = a(3)
             End If
+            v(0) = OfficeNameFor(code, fullName)
             If code <> "" And Not d.Exists(code) Then d.Add code, v
             If Not d.Exists("name:" & fullName) Then d.Add "name:" & fullName, v
         End If

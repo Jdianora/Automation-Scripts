@@ -40,7 +40,9 @@ Private Const LOC_NAME_COL As Long = 1             ' A = full location name
 Private Const LOC_CODE_COL As Long = 3             ' C = abbreviation used in the main sheet
 Private Const REMOTE_BRANCHES As String = "RMT;REMOTE"  ' codes that mean a remote start; separate with ;
 Private Const REMOTE_TEXT As String = "Contoso Health"   ' what Branch Location says for a remote start
-Private Const BRANCH_ALIASES As String = "NORTHSIDE=NTH"  ' main-sheet code = locations code; separate pairs with ;
+Private Const BRANCH_ALIASES As String = "NORTHSIDE=NTH;SUMMIT=SMT"  ' main-sheet code = locations code; separate pairs with ;
+' Branches whose packet name isn't their legal name in the locations file (code=name to print; separate with ;)
+Private Const BRANCH_NAME_OVERRIDES As String = "SMT=Contoso Health of Summit"
 Private Const ROLE_ALIASES As String = "SW=Social Worker;HCC=Health Care Consultant;CNA=Certified Nursing Assistant;LPN=Licensed Practical Nurse;Triage RN=RN Triage;" & _
     "DBD=Regional Director of Business Development;RDBD=Regional Director of Business Development;" & _
     "Director of Business Development=Regional Director of Business Development;" & _
@@ -693,6 +695,17 @@ Private Function LookupBranch(d As Object, ByVal code As String) As String
     End If
 End Function
 
+'Name overrides - e.g. SMT's legal name is "Northpeak Health Inc" but packets say "Contoso Health of Summit"
+Private Sub ApplyNameOverrides(d As Object)
+    Dim pair As Variant, k As String, v As String
+    For Each pair In Split(BRANCH_NAME_OVERRIDES, ";")
+        If InStr(pair, "=") > 0 Then
+            k = Trim$(Split(pair, "=")(0)): v = Trim$(Mid$(pair, InStr(pair, "=") + 1))
+            If Len(k) > 0 And Len(v) > 0 Then d(k) = v
+        End If
+    Next pair
+End Sub
+
 'Reads the locations workbook into code -> "Contoso Health of <full name>"
 Private Function LoadBranches() As Object
     Dim d As Object, wb As Workbook, ws As Worksheet, openedHere As Boolean
@@ -731,6 +744,7 @@ Private Function LoadBranches() As Object
         code = Trim$(CStr(ws.Cells(i, LOC_NAME_COL).Value))
         If Len(code) > 0 And Len(fullName) > 0 And Not d.Exists("name:" & code) Then d.Add "name:" & code, fullName
     Next i
+    ApplyNameOverrides d
 
 Done:
     On Error Resume Next

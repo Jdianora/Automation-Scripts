@@ -10,7 +10,7 @@
     [R] Replacements ...... pick a date; the Replacement Devices rows with that Date are assigned the same way.
     [V] Receive devices ... scan / type IMEIs of devices that came back - they go to In Office - Unused. Blank line
                             when done (Q cancels). Then a checklist of what to unenroll in Knox / retire in Intune.
-                            A Lit Hold device goes to 'Lit Hold in Office' (keeps its name, stays enrolled) and the
+                            A Lit Hold device goes to 'Pending Lit Hold - In Office' (keeps its name, stays enrolled) and the
                             people in $LitHoldNotify are emailed right away.
     [U] Unenroll list ..... every device that is NOT In Use on the tracker but is still enrolled in Knox, as a
                             checklist (uses the newest Knox Device List export in Downloads).
@@ -36,7 +36,7 @@ param(
     [switch]$SwitchUser          # sign in as a different Microsoft 365 account
 )
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-12-23'
+$ScriptVersion = '2026-12-30'
 trap { Write-Host "`nERROR: $(($_.Exception.Message -split "`n")[0])" -ForegroundColor Red; Write-Host "  at line $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor DarkGray; Read-Host 'Press Enter to close'; break }
 
 # ---------------- settings ----------------
@@ -67,16 +67,17 @@ $UnusedStatus  = 'In Office - Unused'
 $InUseStatus   = 'In Use'
 $NeverTouch    = '^(Garbage/Retired|Lost)$'                 # never assigned or received
 $LitHoldRx     = '(?i)lit hold'
-$LitHoldInOffice = 'Lit Hold in Office'      # a Lit Hold device that comes back goes here - keeps its name, stays enrolled, kept in the closet
+$LitHoldInOffice = 'Pending Lit Hold - In Office'   # a Lit Hold device that comes back goes here (shows on the tracker's 'Lit Hold - In Office' tab) - keeps its name, stays enrolled, kept in the closet
 $LitHoldInOfficeRx = '(?i)lit hold.*in office'   # already back (this or the older 'Pending Lit Hold - In Office')
 # who is emailed straight away when a Lit Hold device is received (the person who ran it is always included)
 $LitHoldNotify = @('Alex.Admin@contoso.com')
 $NoAskReceive  = '^(Termed - With Manager|Termed - Not Turned In)$'   # received without asking
-$LocationAliases = @{ 'NORTHSIDE' = 'NTH' }
+$LocationAliases = @{ 'NORTHSIDE' = 'NTH'; 'SUMMIT' = 'SMT'; 'REMOTE START' = 'HOME'; 'REMOTE' = 'HOME' }   # remote laptops are named CH-HOME-...
 $LaptopPrefix  = 'CH-'
 # Knox export for the unenroll checks: the newest Device_List_*.xlsx in these folders
 $KnoxExportFolders = @((Join-Path $env:USERPROFILE 'Downloads'), (Join-Path $OnboardFolder 'Automations\Knox Exports'))
 $KnoxExportPattern = 'Device_List_*.xlsx'
+$KnoxMinRows = 200          # an export with fewer devices than this is treated as filtered and skipped
 
 $G = 'https://graph.microsoft.com/v1.0'
 $GraphClientId = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
@@ -344,10 +345,24 @@ function Full-Imei([string]$s) {
 }
 function Is-Imei([string]$s) { return ((($s -replace '\s', '')) -match '^\d{14,16}$') }
 function Clean([string]$s) { return ($s -replace '[^A-Za-z\-'']', '') }
+function Parse-DeviceCell([string]$v) {
+    # "PF6HDESE - 21QA0037US - LENOVO" -> serial PF6HDESE, model 21QA0037US, brand LENOVO.  A plain IMEI / serial comes back as is.
+    $parts = @(($v.Trim()) -split '\s+-\s+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $parts) { return $null }
+    $key = ($parts[0] -replace '\s', '')
+    return [pscustomobject]@{ Key = $key; Model = $(if ($parts.Count -gt 1) { $parts[1] } else { '' }); Brand = $(if ($parts.Count -gt 2) { $parts[2] } else { '' }); Raw = $v.Trim() }
+}
+function Cell-Device([string]$v, [string]$imeiType, [string]$col) {
+    # an IMEI -> the column's phone / tablet type; anything else (a serial, or SERIAL - MODEL - BRAND) -> Laptop
+    $d = Parse-DeviceCell $v
+    if (-not $d -or -not $d.Key) { return $null }
+    $type = if (Is-Imei $d.Key) { $imeiType } else { 'Laptop' }
+    return [pscustomobject]@{ Key = $d.Key; Type = $type; From = $col; Model = $d.Model; Brand = $d.Brand }
+}
 function Map-Loc([string]$loc) {
     $l = ("" + $loc).Trim().ToUpper()
     if ($LocationAliases.ContainsKey($l)) { return $LocationAliases[$l] }
-    return $l
+    return ($l -replace '[^A-Z0-9]', '')
 }
 function Name-Number([string]$nm, [string]$base) {
     # "Didier.Fernandez--Rivas_Android_2" vs base "Didier.Fernandez-Rivas" -> 2 (only the letters are compared)
@@ -443,14 +458,13 @@ function Get-NewHires {
         if (-not ($first -or $last)) { continue }
         $start = To-Date $c[$OnbCol.Start]
         $devs = @(); $tracking = ''
-        $ph = ("" + $c[$OnbCol.Phone]).Trim(); if ($ph) { $devs += [pscustomobject]@{ Key = $ph; Type = 'Phone'; From = $OnbCol.Phone } }
-        $tb = ("" + $c[$OnbCol.Tablet]).Trim()
-        if ($tb) { $devs += [pscustomobject]@{ Key = $tb; Type = $(if (Is-Imei $tb) { 'Tablet' } else { 'Laptop' }); From = $OnbCol.Tablet } }
+        $ph = ("" + $c[$OnbCol.Phone]).Trim(); if ($ph) { $dv = Cell-Device $ph 'Phone' $OnbCol.Phone; if ($dv) { $devs += $dv } }
+        $tb = ("" + $c[$OnbCol.Tablet]).Trim(); if ($tb) { $dv = Cell-Device $tb 'Tablet' $OnbCol.Tablet; if ($dv) { $devs += $dv } }
         foreach ($x in $OnbCol.Extra1, $OnbCol.Extra2) {
             $v = ("" + $c[$x]).Trim()
             if (-not $v) { continue }
             if (Is-Tracking $v) { if (-not $tracking) { $tracking = $v } }
-            elseif ($v -match '^[A-Za-z0-9\-]{5,20}$') { $devs += [pscustomobject]@{ Key = $v; Type = $(if (Is-Imei $v) { 'Tablet' } else { 'Laptop' }); From = $x } }
+            else { $dv = Cell-Device $v 'Tablet' $x; if ($dv -and $dv.Key -match '^[A-Za-z0-9\-]{5,20}$') { $devs += $dv } }
         }
         $send = ("" + $c[$OnbCol.SendTo]).Trim(); $area = ("" + $c[$OnbCol.Area]).Trim()
         $loc = if ($send -match '^[A-Za-z]{2,6}$') { $send } else { $area }
@@ -486,7 +500,14 @@ function Get-Replacements($hires) {
         if (-not $loc -and $match) { $loc = $match.Loc }
         $want = ("" + $(if ($col.Device) { $c[$col.Device] } else { '' })).Trim()
         $type = if ($want -match '(?i)laptop|computer|pc') { 'Laptop' } elseif ($want -match '(?i)tablet|tab') { 'Tablet' } elseif ($want -match '(?i)phone|cell') { 'Phone' } elseif (Is-Imei $key) { '' } else { 'Laptop' }
-        $devs = @(); foreach ($k in @($key -split '[,;/\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $devs += [pscustomobject]@{ Key = $k; Type = $type; From = $col.Serial } }
+        $devs = @()
+        foreach ($k in @($key -split '[,;/\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            $d = Parse-DeviceCell $k
+            if (-not $d) { continue }
+            $t2 = if ($type) { $type } elseif (Is-Imei $d.Key) { '' } else { 'Laptop' }
+            if ($d.Brand -or $d.Model) { if (-not (Is-Imei $d.Key)) { $t2 = 'Laptop' } }
+            $devs += [pscustomobject]@{ Key = $d.Key; Type = $t2; From = $col.Serial; Model = $d.Model; Brand = $d.Brand }
+        }
         $list.Add([pscustomobject]@{ Row = $r.Row; First = $first; Last = $last; Name = $nm; Email = $email; Loc = $loc; Want = $want
                                      Date = (To-Date $c[$col.Date]); Devices = $devs })
     }
@@ -521,6 +542,7 @@ function Plan-Assign($t, $p, $context, $plans) {
             elseif ($row -and (Is-Theirs $row.Name $p $false)) { $pl.NewName = $row.Name }
             else { $base = "$(Clean $p.First).$(Clean $p.Last)"; $pl.NewName = "$($base)_Android_$(Next-Number $t $base (@($plans) + @($out)))" }
             $stamp = "Assigned to $($p.Email) $(Get-Date -Format 'MM/dd/yyyy') ($context)"
+            if (-not $row -and $d.PSObject.Properties['Model'] -and ($d.Model -or $d.Brand)) { $stamp = "$(@($d.Brand, $d.Model | Where-Object { $_ }) -join ' ') | $stamp" }
             $pl.NewComm = if ($pl.OldComm) { "$($pl.OldComm) | $stamp" } else { $stamp }
         }
         $out += $pl
@@ -850,9 +872,14 @@ function Send-LitHoldAlert($lit) {
 function Read-KnoxExport {
     $files = @()
     foreach ($dir in $KnoxExportFolders) { if ($dir -and (Test-Path -LiteralPath $dir)) { $files += @(Get-ChildItem -LiteralPath $dir -Filter $KnoxExportPattern -File -ErrorAction SilentlyContinue) } }
-    $f = $files | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    # newest full export - a search / filtered export (only a few rows) is skipped, or every other device would look "Not in Knox"
+    $f = $null; $rows = $null
+    foreach ($cand in ($files | Sort-Object LastWriteTime -Descending)) {
+        $r0 = Read-Xlsx $cand.FullName ''
+        if ($r0.Count -ge $KnoxMinRows) { $f = $cand; $rows = $r0; break }
+        Write-Host "  Skipping $($cand.Name) - only $([math]::Max(0, $r0.Count - 1)) device(s), looks like a filtered / search export" -ForegroundColor Yellow
+    }
     if (-not $f) { return $null }
-    $rows = Read-Xlsx $f.FullName ''
     $hdr = $null; foreach ($r in $rows) { if ($r.Row -eq 1) { $hdr = $r.Cells } }
     $c = @{}
     foreach ($k in $hdr.Keys) {
@@ -881,6 +908,7 @@ function Read-KnoxExport {
     }
     return [pscustomobject]@{ File = $f.Name; Date = $f.LastWriteTime; Idx = $idx }
 }
+function Short-Name([string]$n) { if (-not $n) { return '(no name)' }; return ($n -replace '(?i)_(android_?)?\d+$', '') }
 function Is-Enrolled($rec) { return ($rec -and $rec.Status -in 'Enrolled', 'Disconnected', 'Provisioning') }
 function Get-UnenrollChecklist($plans) {
     # what still has to be done by hand in Knox / Intune for devices that came back
@@ -890,17 +918,17 @@ function Get-UnenrollChecklist($plans) {
     foreach ($pl in $plans) {
         $laptop = ($pl.Type -match '(?i)laptop|desktop')
         $lit = ($pl.NewStatus -eq $LitHoldInOffice)
-        if ($lit) { $items += [pscustomobject]@{ Section = 'LIT HOLD'; Done = $false; Text = "Keep in the closet, ENROLLED$(if ($laptop) { ' in Intune' } else { ' in Knox' }) - do not unenroll / wipe / reissue: $($pl.OldName) ($($pl.Key))" }; continue }
+        if ($lit) { $items += [pscustomobject]@{ Section = 'LIT HOLD'; Done = $false; Text = "Keep in the closet, ENROLLED: $(Short-Name $pl.OldName) - $($pl.Key)"; Detail = "Do not unenroll, wipe or reissue$(if ($laptop) { ' (Intune)' } else { ' (Knox)' })" }; continue }
         if ($laptop) {
-            $items += [pscustomobject]@{ Section = 'INTUNE'; Done = $false; Text = "Retire / wipe in Intune: $(if ($pl.OldName) { $pl.OldName } else { '(no name)' }) ($($pl.Key))" }
+            $items += [pscustomobject]@{ Section = 'INTUNE'; Done = $false; Text = "Retire / wipe in Intune: $(if ($pl.OldName) { $pl.OldName } else { '(no name)' }) - $($pl.Key)"; Detail = '' }
             continue
         }
         $rec = if ($kx) { $kx.Idx[(TrackKey (Full-Imei $pl.Key))] } else { $null }
         if ($lit) { $items += [pscustomobject]@{ Section = 'LIT HOLD'; Done = $false; Text = "Keep in the closet, ENROLLED - do not unenroll / wipe / reissue: $($pl.OldName) ($($pl.Key))" }; continue }
-        if (-not $kx) { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $false; Text = "Check Knox and unenroll: $(if ($pl.OldName) { $pl.OldName } else { '(no name)' }) ($($pl.Key))" }; continue }
-        if (Is-Enrolled $rec) { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $false; Text = "Unenroll in Knox: $($rec.Name) ($($pl.Key)) - $($rec.Status), $($rec.Email), last seen $($rec.Seen)" } }
-        elseif ($rec) { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $true; Text = "Already unenrolled in Knox: $($rec.Name) ($($pl.Key))" } }
-        else { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $true; Text = "Not in Knox: $(if ($pl.OldName) { $pl.OldName } else { '(no name)' }) ($($pl.Key))" } }
+        if (-not $kx) { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $false; Text = "Check Knox and unenroll: $(Short-Name $pl.OldName) - $($pl.Key)"; Detail = '' }; continue }
+        if (Is-Enrolled $rec) { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $false; Text = "Unenroll in Knox: $(Short-Name $rec.Name) - $($pl.Key)"; Detail = "Last seen $(if ($rec.Seen) { $rec.Seen } else { '?' })$(if ($rec.Status -ne 'Enrolled') { "  ($($rec.Status))" })" } }
+        elseif ($rec) { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $true; Text = "Already unenrolled in Knox: $(Short-Name $rec.Name) - $($pl.Key)"; Detail = '' } }
+        else { $items += [pscustomobject]@{ Section = 'KNOX'; Done = $true; Text = "Not in Knox: $(Short-Name $pl.OldName) - $($pl.Key)"; Detail = '' } }
     }
     return [pscustomobject]@{ Source = $(if ($kx) { "Knox export $($kx.File) ($($kx.Date.ToString('M/d h:mm tt')))" } else { "no Knox export found in $($KnoxExportFolders -join ' or ')" }); Items = $items }
 }
@@ -914,7 +942,12 @@ function Show-Checklist($cl, [string]$title) {
         $label = if ($sec -match '^[A-Z]\. ') { $sec } else { "$n. $sec" }
         Write-Host "`n  $label" -ForegroundColor White
         foreach ($it in $cl.Items | Where-Object { $_.Section -eq $sec }) {
-            if ($it.Done) { Write-Host "     [x] $($it.Text)" -ForegroundColor DarkGray } else { Write-Host "     [ ] $($it.Text)" -ForegroundColor Yellow }
+            if ($it.Done) { Write-Host "     [x] $($it.Text)" -ForegroundColor DarkGray }
+            else {
+                Write-Host "     [ ] $($it.Text)" -ForegroundColor Yellow
+                if ($it.PSObject.Properties['Detail'] -and $it.Detail) { Write-Host "         $($it.Detail)" -ForegroundColor Gray }
+                Write-Host ''
+            }
         }
     }
 }
@@ -925,7 +958,7 @@ function Checklist-Html($cl) {
     foreach ($sec in @($cl.Items | Select-Object -ExpandProperty Section -Unique)) {
         $n++
         $label = if ($sec -match '^[A-Z]\. ') { $sec } else { "$n. $sec" }
-        $h += "<p><b>$(Html $label)</b><br>" + (($cl.Items | Where-Object { $_.Section -eq $sec } | ForEach-Object { "$(if ($_.Done) { '[x]' } else { '[ ]' }) $(Html $_.Text)" }) -join '<br>') + '</p>'
+        $h += "<p><b>$(Html $label)</b><br>" + (($cl.Items | Where-Object { $_.Section -eq $sec } | ForEach-Object { "$(if ($_.Done) { '[x]' } else { '[ ]' }) $(Html $_.Text)" + $(if ($_.PSObject.Properties['Detail'] -and $_.Detail) { "<br>&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#666'>$(Html $_.Detail)</span>" } else { '' }) }) -join '<br>') + '</p>'
     }
     return $h
 }
@@ -951,7 +984,7 @@ function Do-UnenrollList {
             '^Termed - Not Turned In$'    { 'D. TERMED - NOT TURNED IN - not back yet: keep enrolled so it can be locked / found, unenroll when it comes back'; break }
             default                       { "E. OTHER ($st) - check"; break }
         }
-        $items += [pscustomobject]@{ Section = $sec; Done = $false; Text = "$($rec.Name) - $ty $key (row $($t.FirstRow + $i), $(if ($st) { $st } else { 'blank status' })) - Knox: $($rec.Status), $($rec.Email), last seen $($rec.Seen)" }
+        $items += [pscustomobject]@{ Section = $sec; Done = $false; Text = "Unenroll in Knox: $(Short-Name $rec.Name) - $key"; Detail = "Last seen $(if ($rec.Seen) { $rec.Seen } else { '?' })$(if ($rec.Status -ne 'Enrolled') { "  ($($rec.Status))" })   |   $ty, tracker row $($t.FirstRow + $i)" }
         $rows += [pscustomobject]@{ Row = $t.FirstRow + $i; ImeiSerial = $key; Type = $ty; TrackerStatus = $st; TrackerName = CellText $r[$t.Ci.Name]
                                     KnoxStatus = $rec.Status; KnoxName = $rec.Name; KnoxEmail = $rec.Email; LastSeen = $rec.Seen; Group = $rec.Group }
     }
